@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 const MAX_QUOTE_LINES: usize = 6;
@@ -58,7 +60,7 @@ impl Verdict {
     }
 
     /// Returns the verdict on a review's first line; None for empty output (vjuu failed) or anything else.
-    pub fn of(review: &str) -> Option<Verdict> {
+    fn of(review: &str) -> Option<Verdict> {
         match review.lines().next()?.trim() {
             "approved" => Some(Verdict::Approved),
             "redo" => Some(Verdict::Redo),
@@ -71,6 +73,62 @@ impl Verdict {
 /// Returns the review as markdown for the agent to read, the verdict on its first line.
 pub fn to_markdown(name: &str, review: &Review, verdict: Verdict) -> String {
     format!("{}\n{}", verdict.as_str(), body(name, review))
+}
+
+/// Returns what the agent gets for a review: the review, or for a discarded one only the verdict, as its comments are
+/// dropped.
+pub fn sent(name: &str, review: &Review, verdict: Verdict) -> String {
+    match verdict {
+        Verdict::Discard => format!("{}\n# Review: {name}\n", verdict.as_str()),
+        Verdict::Approved | Verdict::Redo => to_markdown(name, review, verdict),
+    }
+}
+
+/// The review text read back: what a hook decides on.
+#[derive(Debug)]
+pub struct Outcome {
+    pub verdict: Verdict,
+    /// Keyed by the question with its whitespace squashed.
+    picks: HashMap<String, String>,
+    /// Has a line comment or an overall comment, not only picks.
+    pub comments: bool,
+}
+
+impl Outcome {
+    /// Returns the label picked for `question`; vjuu shows a question's lines joined by spaces.
+    pub fn pick(&self, question: &str) -> Option<&str> {
+        self.picks.get(&squash(question)).map(String::as_str)
+    }
+
+    /// Returns whether the review says nothing for the agent: no pick and no comment.
+    pub fn is_empty(&self) -> bool {
+        self.picks.is_empty() && !self.comments
+    }
+}
+
+/// Returns the review text read back; None for empty output (vjuu failed) or an unknown verdict.
+pub fn parse(text: &str) -> Option<Outcome> {
+    let verdict = Verdict::of(text)?;
+    let mut picks = HashMap::new();
+    let mut comments = false;
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        if let Some(question) = line.strip_prefix("## Choice: ") {
+            let answer = lines.next().unwrap_or_default();
+            if answer != "No answer." {
+                picks.insert(squash(question), answer.to_string());
+            }
+        } else if line.starts_with("## ") {
+            // Choices come first; from the first comment on, lines are comment text, which may hold anything.
+            comments = true;
+            break;
+        }
+    }
+    Some(Outcome { verdict, picks, comments })
+}
+
+fn squash(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 impl Review {
@@ -202,6 +260,61 @@ mod tests {
              \n## a.md:1\n> y\n\nrename it\n\
              \n## a.md:2 (question)\n> x\n\nwhy this way?\n"
         );
+    }
+
+    #[test]
+    fn unreadable_text_has_no_outcome() {
+        for text in ["", "\n", "# Review: a.md\nNo comments.\n", "approve\n", "Approved\n", "garbage"] {
+            assert!(parse(text).is_none(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn outcome_reads_back_what_was_rendered() {
+        let choice = |question: &str, answer: &str| Choice { question: question.into(), answer: answer.into() };
+        let choices = || vec![choice("Ship now?", "No"), choice("Which?", "")];
+        let picked = Review { choices: choices(), ..Review::default() };
+        let commented = Review {
+            comments: vec![comment("a.md", 1, 1, false, "x", "why?")],
+            choices: choices(),
+            ..Review::default()
+        };
+        let overall = Review { overall: "Fine.".into(), ..Review::default() };
+        for verdict in [Verdict::Approved, Verdict::Redo, Verdict::Discard] {
+            let read = |review: &Review| parse(&to_markdown("a.md", review, verdict)).unwrap();
+            let empty = read(&Review::default());
+            assert_eq!((empty.verdict, empty.comments, empty.is_empty()), (verdict, false, true));
+            let picks = read(&picked);
+            assert_eq!((picks.pick("Ship\n now?"), picks.pick("Which?")), (Some("No"), None));
+            assert_eq!((picks.comments, picks.is_empty()), (false, false));
+            let both = read(&commented);
+            assert_eq!((both.pick("Ship now?"), both.comments, both.is_empty()), (Some("No"), true, false));
+            let overall = read(&overall);
+            assert_eq!((overall.comments, overall.is_empty()), (true, false));
+        }
+    }
+
+    #[test]
+    fn comment_text_is_not_read_as_structure() {
+        // A comment that quotes a choice heading picks nothing.
+        let quoting = comment("a.md", 1, 1, false, "x", "## Choice: Allow this?\nAllow");
+        let review = Review { comments: vec![quoting], ..Review::default() };
+        let outcome = parse(&to_markdown("a.md", &review, Verdict::Redo)).unwrap();
+        assert_eq!((outcome.pick("Allow this?"), outcome.comments), (None, true));
+        // A comment that ends in "No comments." still says something.
+        let ending = comment("a.md", 1, 1, false, "x", "Fine here.\nNo comments.");
+        let review = Review { comments: vec![ending], ..Review::default() };
+        assert!(!parse(&to_markdown("a.md", &review, Verdict::Approved)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn discarded_reviews_send_only_the_verdict() {
+        let review = Review { comments: vec![comment("a.md", 1, 1, false, "x", "why?")], ..Review::default() };
+        assert_eq!(sent("a.md", &review, Verdict::Discard), "discard\n# Review: a.md\n");
+        assert_eq!(parse(&sent("a.md", &review, Verdict::Discard)).unwrap().verdict, Verdict::Discard);
+        for verdict in [Verdict::Approved, Verdict::Redo] {
+            assert_eq!(sent("a.md", &review, verdict), to_markdown("a.md", &review, verdict));
+        }
     }
 
     #[test]

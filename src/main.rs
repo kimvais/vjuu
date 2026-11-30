@@ -7,7 +7,6 @@ mod theme;
 mod tray;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -472,19 +471,16 @@ fn ask_markdown(context: Option<&str>, questions: &[serde_json::Value]) -> Strin
 /// Returns the hook output for a review of AskUserQuestion: the answers when every question was picked and nothing
 /// else said, otherwise the whole review for Claude to read; None when the user answered nothing.
 fn ask_decision(tool_input: &serde_json::Value, review: &str) -> Option<String> {
-    if matches!(Verdict::of(review), None | Some(Verdict::Discard)) || !has_comments(review) {
-        return None;
-    }
-    let (picks, other_comments) = picks(review);
+    let outcome = review::parse(review).filter(|o| o.verdict != Verdict::Discard && !o.is_empty())?;
     let questions = tool_input["questions"].as_array().into_iter().flatten();
     let answers: Option<serde_json::Map<String, serde_json::Value>> = questions
         .map(|q| {
             let question = q["question"].as_str()?;
-            Some((question.to_string(), picks.get(&squash(question))?.clone().into()))
+            Some((question.to_string(), outcome.pick(question)?.into()))
         })
         .collect();
     let output = match answers {
-        Some(answers) if !other_comments => {
+        Some(answers) if !outcome.comments => {
             let mut input = tool_input.clone();
             input["answers"] = answers.into();
             serde_json::json!({ "hookEventName": "PreToolUse", "permissionDecision": "allow", "updatedInput": input })
@@ -503,29 +499,6 @@ fn ask_decision(tool_input: &serde_json::Value, review: &str) -> Option<String> 
         }
     };
     Some(serde_json::json!({ "hookSpecificOutput": output }).to_string())
-}
-
-/// Returns a review's choice picks, keyed by the question with its whitespace squashed, and whether it has other comments.
-fn picks(review: &str) -> (HashMap<String, String>, bool) {
-    let mut picks = HashMap::new();
-    let mut other_comments = false;
-    let mut lines = review.lines();
-    while let Some(line) = lines.next() {
-        if let Some(question) = line.strip_prefix("## Choice: ") {
-            let answer = lines.next().unwrap_or_default();
-            if answer != "No answer." {
-                picks.insert(squash(question), answer.to_string());
-            }
-        } else if line.starts_with("## ") {
-            other_comments = true;
-        }
-    }
-    (picks, other_comments)
-}
-
-/// vjuu shows a choice question's lines joined by spaces.
-fn squash(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 const PERMISSION_QUESTION: &str = "Allow this?";
@@ -606,12 +579,11 @@ fn fence(lang: &str, text: &str) -> String {
 /// Returns the PermissionRequest hook output for a review: a pick decides, and without one approved allows once and
 /// redo denies; None when discarded, closed, or vjuu failed, so the terminal prompt asks.
 fn permission_decision(event: &serde_json::Value, review: &str) -> Option<String> {
-    let verdict = Verdict::of(review)?;
-    if verdict == Verdict::Discard {
+    let outcome = review::parse(review)?;
+    if outcome.verdict == Verdict::Discard {
         return None;
     }
-    let (picks, _) = picks(review);
-    let decision = match (picks.get(PERMISSION_QUESTION).map(String::as_str), verdict) {
+    let decision = match (outcome.pick(PERMISSION_QUESTION), outcome.verdict) {
         (Some("Allow"), _) | (None, Verdict::Approved) => serde_json::json!({ "behavior": "allow" }),
         (Some("Always allow"), _) => {
             serde_json::json!({ "behavior": "allow", "updatedPermissions": event["permission_suggestions"] })
@@ -645,12 +617,6 @@ fn review_in_child(kind: &str, event: &serde_json::Value, args: &[&OsStr]) -> St
     }
     let out = vjuu.args(args).stdin(process::Stdio::null()).output();
     out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
-}
-
-/// Returns whether a review has anything for the agent: empty output (vjuu failed) or "No comments." has not.
-fn has_comments(review: &str) -> bool {
-    let review = review.trim();
-    !review.is_empty() && !review.ends_with("\nNo comments.")
 }
 
 /// Returns the tool calls Claude made since the user's last prompt, latest first.
@@ -815,7 +781,8 @@ fn turn_base(worktree: &Path, since: Option<i64>) -> String {
 /// vjuu failed, so the turn just ends.
 fn turn_feedback(review: &str) -> Option<String> {
     let review = review.trim();
-    let context = match (Verdict::of(review)?, has_comments(review)) {
+    let outcome = review::parse(review)?;
+    let context = match (outcome.verdict, !outcome.is_empty()) {
         (Verdict::Discard, _) => return None,
         (Verdict::Approved, false) => "The user approved this turn's changes in vjuu. Proceed to the next step \
             without asking for approval again, as the vjuu skill says for `approved`."
@@ -843,7 +810,8 @@ fn turn_feedback(review: &str) -> Option<String> {
 /// None when discarded, closed, or vjuu failed, so Claude Code's own approval prompt follows.
 fn plan_decision(review: &str) -> Option<String> {
     let review = review.trim();
-    let output = match Verdict::of(review)? {
+    let outcome = review::parse(review)?;
+    let output = match outcome.verdict {
         Verdict::Discard => return None,
         Verdict::Approved => {
             let mut output = serde_json::json!({
@@ -851,7 +819,7 @@ fn plan_decision(review: &str) -> Option<String> {
                 "permissionDecision": "allow",
                 "permissionDecisionReason": "Approved in vjuu.",
             });
-            if has_comments(review) {
+            if !outcome.is_empty() {
                 output["additionalContext"] = format!(
                     "The user approved the plan in vjuu, with the comments below. Apply the minor ones as you carry \
                      out the plan. If one changes behaviour, update the plan file and open it in vjuu again before \
@@ -1596,10 +1564,6 @@ fn save_image(dir: &Path, mime: &str, base64: &str) -> Result<String, String> {
 /// only the verdict, as its comments are dropped. The file keeps them either way, so nothing typed is lost.
 fn save_review(name: &str, review: &Review, verdict: Verdict) -> String {
     let md = review::to_markdown(name, review, verdict);
-    let sent = match verdict {
-        Verdict::Discard => format!("discard\n# Review: {name}\n"),
-        Verdict::Approved | Verdict::Redo => md.clone(),
-    };
     let dir = reviews_dir();
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let slug: String =
@@ -1608,7 +1572,7 @@ fn save_review(name: &str, review: &Review, verdict: Verdict) -> String {
     if let Err(e) = fs::create_dir_all(&dir).and_then(|_| fs::write(&path, &md)) {
         eprintln!("Could not save review to {}: {e}", path.display());
     }
-    sent
+    review::sent(name, review, verdict)
 }
 
 fn print_last() -> ! {
@@ -1716,6 +1680,7 @@ mod tests {
         is_diff, is_vjuu, kind_of, last_assistant_text, plan_decision, previous_plan, revised_doc, session_dir,
         transcript_title, turn_diff, turn_feedback, turn_started, unix_seconds,
     };
+    use super::{Review, Verdict, review};
     use super::{change_request, checkout_context, fence, permission_decision, permission_markdown};
     use super::{changed_since, expand, shell_commands};
 
@@ -1832,31 +1797,65 @@ mod tests {
         assert_eq!(fence("md", "a ```b``` c"), "````md\na ```b``` c\n````\n");
     }
 
+    /// Returns the review text the hook gets back from vjuu.
+    fn review_text(name: &str, verdict: Verdict, review: &Review) -> String {
+        review::sent(name, review, verdict)
+    }
+
+    /// Returns review text without its verdict line, as no vjuu prints it.
+    fn unverdicted(text: &str) -> String {
+        text.split_once('\n').unwrap().1.to_string()
+    }
+
+    fn picked(picks: &[(&str, &str)]) -> Review {
+        let choices = picks.iter().map(|(q, a)| review::Choice { question: q.to_string(), answer: a.to_string() });
+        Review { choices: choices.collect(), ..Review::default() }
+    }
+
+    fn commented(file: &str, line: u32, quote: &str, text: &str) -> review::Comment {
+        review::Comment {
+            file: file.into(),
+            start: line,
+            end: line,
+            quote: quote.into(),
+            text: text.into(),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn permission_picks_decide() {
         let event = bash_request();
         let decide = |review: &str| {
             permission_decision(&event, review).map(|d| serde_json::from_str::<serde_json::Value>(&d).unwrap())
         };
+        let text = |verdict, review: &Review| review_text("p.md", verdict, review);
+        let allow = |answer: &str| picked(&[("Allow this?", answer)]);
         // Discarded, closed, vjuu failed, or no verdict: the terminal prompt asks, whatever was picked.
         for review in [
-            "",
-            "# Review: p.md\nNo comments.\n",
-            "discard\n# Review: p.md\n",
-            "# Review: p.md\n\n## Choice: Allow this?\nAllow\n",
+            String::new(),
+            unverdicted(&text(Verdict::Approved, &Review::default())),
+            text(Verdict::Discard, &allow("Allow")),
+            unverdicted(&text(Verdict::Approved, &allow("Allow"))),
         ] {
-            assert_eq!(decide(review), None, "{review:?}");
+            assert_eq!(decide(&review), None, "{review:?}");
         }
-        let picked = |answer: &str| format!("approved\n# Review: p.md\n\n## Choice: Allow this?\n{answer}\n");
         let decision = |review: &str| decide(review).unwrap()["hookSpecificOutput"]["decision"].clone();
-        assert_eq!(decision(&picked("Allow")), serde_json::json!({ "behavior": "allow" }));
-        assert_eq!(decision("approved\n# Review: p.md\nNo comments.\n"), serde_json::json!({ "behavior": "allow" }));
+        assert_eq!(decision(&text(Verdict::Approved, &allow("Allow"))), serde_json::json!({ "behavior": "allow" }));
+        assert_eq!(decision(&text(Verdict::Approved, &Review::default())), serde_json::json!({ "behavior": "allow" }));
         assert_eq!(
-            decision(&picked("Always allow")),
+            decision(&text(Verdict::Approved, &allow("Always allow"))),
             serde_json::json!({ "behavior": "allow", "updatedPermissions": event["permission_suggestions"] })
         );
-        let because = "redo\n# Review: p.md (1 comment)\n\n## p.md:5\n> npm test\n\nRun only the unit tests.\n";
-        for review in [picked("Deny"), because.to_string(), "redo\n# Review: p.md\nNo comments.\n".to_string()] {
+        let because = Review {
+            comments: vec![commented("p.md", 5, "npm test", "Run only the unit tests.")],
+            ..Review::default()
+        };
+        for review in [
+            text(Verdict::Approved, &allow("Deny")),
+            text(Verdict::Redo, &because),
+            text(Verdict::Redo, &Review::default()),
+        ] {
             let out = decide(&review).unwrap();
             assert_eq!(out["hookSpecificOutput"]["hookEventName"], "PermissionRequest");
             assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "deny", "{review}");
@@ -1882,7 +1881,10 @@ mod tests {
         let md = ask_markdown(None, input["questions"].as_array().unwrap());
         assert!(md.ends_with("\n```choice multi\nWhich checks?\n- Lint\n- Tests\n```\n"), "{md}");
         // vjuu joins the picks; they go to Claude Code as its picker would send them.
-        let decision = ask_decision(&input, "approved\n# Review: ask.md\n\n## Choice: Which checks?\nLint, Tests\n");
+        let decision = ask_decision(
+            &input,
+            &review_text("ask.md", Verdict::Approved, &picked(&[("Which checks?", "Lint, Tests")])),
+        );
         let out: serde_json::Value = serde_json::from_str(&decision.unwrap()).unwrap();
         assert_eq!(
             out["hookSpecificOutput"]["updatedInput"]["answers"],
@@ -1908,30 +1910,31 @@ mod tests {
         let decide = |review: &str| -> Option<serde_json::Value> {
             ask_decision(&input, review).map(|d| serde_json::from_str::<serde_json::Value>(&d).unwrap())
         };
+        let text = |verdict, review: &Review| review_text("ask.md", verdict, review);
         // Discarded or closed, even with picks, or approved without one: Claude Code's picker asks instead.
-        let picks = "# Review: ask.md\n\n## Choice: Which framework?\nVue\n\n## Choice: Ship now?\nNo\n";
+        let picks = || picked(&[("Which framework?", "Vue"), ("Ship now?", "No")]);
         for review in [
-            "approved\n# Review: ask.md\nNo comments.\n".to_string(),
+            text(Verdict::Approved, &Review::default()),
             String::new(),
-            format!("discard\n{picks}"),
-            picks.to_string(),
+            review::to_markdown("ask.md", &picks(), Verdict::Discard),
+            unverdicted(&text(Verdict::Approved, &picks())),
         ] {
             assert_eq!(decide(&review), None, "{review:?}");
         }
 
-        let picked = &format!("approved\n{picks}");
+        let picked_text = &text(Verdict::Approved, &picks());
         let mut expected = input.clone();
         expected["answers"] = serde_json::json!({ "Which framework?": "Vue", "Ship\n now?": "No" });
         assert_eq!(
-            decide(picked),
+            decide(picked_text),
             Some(serde_json::json!({ "hookSpecificOutput": {
                 "hookEventName": "PreToolUse", "permissionDecision": "allow", "updatedInput": expected } }))
         );
 
-        let commented = format!("{picked}\n## ask.md:9\n> - Vue\n\nVue 3 only.\n");
-        let unanswered =
-            "redo\n# Review: ask.md\n\n## Choice: Which framework?\nReact\n\n## Choice: Ship now?\nNo answer.\n";
-        for review in [commented.as_str(), unanswered] {
+        let with_comment = Review { comments: vec![commented("ask.md", 9, "- Vue", "Vue 3 only.")], ..picks() };
+        let unanswered = picked(&[("Which framework?", "React"), ("Ship now?", "")]);
+        for review in [text(Verdict::Approved, &with_comment), text(Verdict::Redo, &unanswered)] {
+            let review = review.as_str();
             let out = decide(review).unwrap();
             assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny", "{review}");
             let reason = out["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
@@ -2047,23 +2050,29 @@ mod tests {
 
     #[test]
     fn turn_verdicts_go_back_to_claude() {
-        let comments = "# Review: x.diff (1 comment)\n\n## a.rs:3\n> +x\n\nWhy?\n";
+        let text = |verdict, review: &Review| review_text("x.diff", verdict, review);
+        let comments = Review { comments: vec![commented("a.rs", 3, "+x", "Why?")], ..Review::default() };
         // Discarded (with its comments dropped), closed, vjuu failed, or no verdict: the turn ends.
-        for review in ["", "discard\n# Review: x.diff\n", "# Review: x.diff\nNo comments.\n", comments] {
-            assert_eq!(turn_feedback(review), None, "{review:?}");
+        for review in [
+            String::new(),
+            text(Verdict::Discard, &comments),
+            unverdicted(&text(Verdict::Approved, &Review::default())),
+            unverdicted(&text(Verdict::Approved, &comments)),
+        ] {
+            assert_eq!(turn_feedback(&review), None, "{review:?}");
         }
         let context = |review: &str| -> String {
             let feedback: serde_json::Value = serde_json::from_str(&turn_feedback(review).unwrap()).unwrap();
             assert_eq!(feedback["hookSpecificOutput"]["hookEventName"], "Stop");
             feedback["hookSpecificOutput"]["additionalContext"].as_str().unwrap().to_string()
         };
-        for (verdict, says) in [("approved", "proceed without asking"), ("redo", "open in vjuu again")] {
-            let review = format!("{verdict}\n{comments}");
+        for (verdict, says) in [(Verdict::Approved, "proceed without asking"), (Verdict::Redo, "open in vjuu again")] {
+            let review = text(verdict, &comments);
             let context = context(&review);
             assert!(context.contains(says) && context.ends_with(review.trim()), "{context}");
         }
-        assert!(context("approved\n# Review: x.diff\nNo comments.\n").contains("Proceed"));
-        assert!(context("redo\n# Review: x.diff\nNo comments.\n").contains("Ask what to change"));
+        assert!(context(&text(Verdict::Approved, &Review::default())).contains("Proceed"));
+        assert!(context(&text(Verdict::Redo, &Review::default())).contains("Ask what to change"));
     }
 
     #[test]
@@ -2194,24 +2203,31 @@ mod tests {
 
     #[test]
     fn plan_verdicts_decide() {
-        let comments = "# Review: plan.md (1 comment)\n\n## plan.md:3\n> Step 2\n\nSkip this step.\n";
+        let text = |verdict, review: &Review| review_text("plan.md", verdict, review);
+        let comments =
+            Review { comments: vec![commented("plan.md", 3, "Step 2", "Skip this step.")], ..Review::default() };
         // Discarded, closed, vjuu failed, or no verdict: leave it to Claude Code's own prompt.
-        for review in ["", "discard\n# Review: plan.md\n", "# Review: plan.md\nNo comments.\n", comments] {
-            assert_eq!(plan_decision(review), None, "{review:?}");
+        for review in [
+            String::new(),
+            text(Verdict::Discard, &comments),
+            unverdicted(&text(Verdict::Approved, &Review::default())),
+            unverdicted(&text(Verdict::Approved, &comments)),
+        ] {
+            assert_eq!(plan_decision(&review), None, "{review:?}");
         }
         let decide = |review: &str| -> serde_json::Value {
             let decision: serde_json::Value = serde_json::from_str(&plan_decision(review).unwrap()).unwrap();
             decision["hookSpecificOutput"].clone()
         };
-        let redo = format!("redo\n{comments}");
+        let redo = text(Verdict::Redo, &comments);
         let out = decide(&redo);
         assert_eq!((&out["hookEventName"], &out["permissionDecision"]), (&"PreToolUse".into(), &"deny".into()));
         assert!(out["permissionDecisionReason"].as_str().unwrap().ends_with(redo.trim()), "{out}");
         // Approved exits plan mode, instead of falling through to Claude Code's prompt; comments come along.
-        let out = decide("approved\n# Review: plan.md\nNo comments.\n");
+        let out = decide(&text(Verdict::Approved, &Review::default()));
         assert_eq!(out["permissionDecision"], "allow");
         assert!(out.get("additionalContext").is_none(), "{out}");
-        let approved = format!("approved\n{comments}");
+        let approved = text(Verdict::Approved, &comments);
         let out = decide(&approved);
         assert_eq!(out["permissionDecision"], "allow");
         assert!(out["additionalContext"].as_str().unwrap().ends_with(approved.trim()), "{out}");
