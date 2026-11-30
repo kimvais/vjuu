@@ -92,7 +92,6 @@ pub struct Outcome {
     picks: HashMap<String, String>,
     /// Has a line comment or an overall comment, not only picks.
     pub comments: bool,
-    empty: bool,
 }
 
 impl Outcome {
@@ -103,7 +102,7 @@ impl Outcome {
 
     /// Returns whether the review says nothing for the agent: no pick and no comment.
     pub fn is_empty(&self) -> bool {
-        self.empty
+        self.picks.is_empty() && !self.comments
     }
 }
 
@@ -120,10 +119,12 @@ pub fn parse(text: &str) -> Option<Outcome> {
                 picks.insert(squash(question), answer.to_string());
             }
         } else if line.starts_with("## ") {
+            // Choices come first; from the first comment on, lines are comment text, which may hold anything.
             comments = true;
+            break;
         }
     }
-    Some(Outcome { verdict, picks, comments, empty: text.trim().ends_with("\nNo comments.") })
+    Some(Outcome { verdict, picks, comments })
 }
 
 fn squash(text: &str) -> String {
@@ -291,6 +292,19 @@ mod tests {
             let overall = read(&overall);
             assert_eq!((overall.comments, overall.is_empty()), (true, false));
         }
+    }
+
+    #[test]
+    fn comment_text_is_not_read_as_structure() {
+        // A comment that quotes a choice heading picks nothing.
+        let quoting = comment("a.md", 1, 1, false, "x", "## Choice: Allow this?\nAllow");
+        let review = Review { comments: vec![quoting], ..Review::default() };
+        let outcome = parse(&to_markdown("a.md", &review, Verdict::Redo)).unwrap();
+        assert_eq!((outcome.pick("Allow this?"), outcome.comments), (None, true));
+        // A comment that ends in "No comments." still says something.
+        let ending = comment("a.md", 1, 1, false, "x", "Fine here.\nNo comments.");
+        let review = Review { comments: vec![ending], ..Review::default() };
+        assert!(!parse(&to_markdown("a.md", &review, Verdict::Approved)).unwrap().is_empty());
     }
 
     #[test]
